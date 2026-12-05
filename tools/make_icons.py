@@ -133,8 +133,20 @@ def i_pencil(d, N, P, W):
     d.polygon([P(.2, .66), P(.34, .8), P(.1, .9)], fill=255)                        # tip
 
 
+def i_filter(d, N, P, W):
+    """A funnel (the filter list)."""
+    d.polygon([P(.12, .16), P(.88, .16), P(.58, .54), P(.58, .86), P(.42, .76), P(.42, .54)], fill=255)
+
+
+def i_clear(d, N, P, W):
+    """A cross (Clear the filter)."""
+    d.line([P(.2, .2), P(.8, .8)], fill=255, width=W(.12))
+    d.line([P(.8, .2), P(.2, .8)], fill=255, width=W(.12))
+
+
 ICONS = {"refresh": i_refresh, "check": i_check, "ext": i_ext, "trash": i_trash, "gear": i_gear, "plus": i_plus,
-         "moon": i_moon, "sun": i_sun, "import": i_import, "export": i_export, "pencil": i_pencil}
+         "moon": i_moon, "sun": i_sun, "import": i_import, "export": i_export, "pencil": i_pencil,
+         "filter": i_filter, "clear": i_clear}
 SIZES = (16, 24)
 
 

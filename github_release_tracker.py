@@ -35,6 +35,8 @@ import json
 import os
 import queue
 import re
+import socket
+import ssl
 import struct
 import sys
 import threading
@@ -51,7 +53,7 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "GitHub Release Tracker"
 # Keep in step with the release tag: tag v1.1.1 <-> APP_VERSION "1.1.1" (build.bat checks the format).
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 APP_ID = "santosasarno-code.GitHubReleaseTracker"  # Windows taskbar identity (so the taskbar shows our icon)
 REPO_URL = "https://github.com/santosasarno-code/github-release-tracker"
 NO_DESCRIPTION = "No description, website, or topics provided."  # same wording GitHub shows for an empty About box
@@ -200,6 +202,28 @@ ICON_MASKS = {
             "XGhRxcxg+39HGFAULdSZGBwtwNLYYo+ZEasoNrUAaF9jPw=="
         ),
     },
+    "filter": {
+        16: (
+            "eNplj80NgzAMRr/EQYxQsUw5c6patccuwQ1xSCdgiy7CMozAIUQfJlShap988JMt/wCucEVCE/xTdt6/Et53JcS0zLRGYDFw"
+            "DsrMQQVGZORCjVHE6ACLamKMnKqtrAjqEGOoNdlx6MkeebvYhmysZMd14Q1ffme8HG7M6c3H4RvP82fb3mF/30qnAVgB2J85"
+            "nQ=="
+        ),
+        24: (
+            "eNqFkTEOgjAUhv9HISHgFZgZTYgTOydg8x4MnoaVc7hwAXdN2NgkDiaFPts0EBDQL136vdf/tSmwi7MCv/DS5LQgST2thSj5"
+            "i1IIgMitWaoJybVLZMYiatUw9g6qjWAHC2T6gNW6PdPC4qJgab3kQm8xFSpbkFzNNMgJb9yzXrfQodkbBOKOleIunsLHpFwO"
+            "g8znKTaJGuaGFinGIzA+wMr7xvsb/qG2/ZP7tYcjLm++r70Wx+trw5ubnw8bHrvfSgJ/+QC8+n6p"
+        ),
+    },
+    "clear": {
+        16: (
+            "eNplT7EKgFAIPJ2CyikaoqWlPfr8xxsMIvqdfsDkFQ0m4nEo5x0AJpQifqD0h4Spg28Y/eKEab5OATPksNUpDYepAKK2jy5F"
+            "aNS0qny0RcAvN8vZNsHzgFEns1S/NPJwH/Tiv+gn+v3lCXlv3X0viw=="
+        ),
+        24: (
+            "eNp9UbsKwCAMTETo1sGx/+rq5g928ysEC01tmhYEr8Ehd5eXCdGP8RzwPIppJTbACtR1tO2ZvAL2lPetU3dEKCJJhU4nkRI0"
+            "2y1ZqgpKV8mLs5LpEbw51oxf/OrfQI8Q40ibcEh/A61CPFs740gjHtQBfcGc6F9gD3hv8z3Du8A7wrvP7AK3VGzd"
+        ),
+    },
 }
 APP_ICON_PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAJxUlEQVR42u2bf4xcVRXHP+fe++bNzM52d7vSUBsqLViNLQYo"
@@ -271,6 +295,657 @@ DATA_FILE = os.path.join(data_dir(), "projects.json")
 
 
 # --------------------------------------------------------------------------
+# Readable network errors
+# --------------------------------------------------------------------------
+def network_error_text(reason):
+    """Readable text for a request that got no answer (URLError.reason or an OSError).
+
+    A certificate problem gets an explanation of the usual causes, because the raw
+    "CERTIFICATE_VERIFY_FAILED ... unable to get issuer certificate" helps nobody.
+    """
+    text = str(reason)
+    short = (text[:160] + "...") if len(text) > 160 else text
+    if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in text:
+        detail = (getattr(reason, "verify_message", "") or short)
+        if getattr(reason, "verify_code", 0) in (9, 10) or "has expired" in text or "not yet valid" in text:
+            return ("Network error: the server's security certificate is not valid yet or has expired (%s). "
+                    "Check that this PC's date and time are correct." % detail)
+        return ("Network error: cannot verify the server's security certificate (%s). Usually caused by "
+                "antivirus HTTPS scanning, a VPN or proxy, a wrong date or time, or Windows not having the "
+                "needed root certificate yet (run Windows Update, or open the site once in Edge)." % detail)
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in text:
+        return "Network error: the request timed out. Try again in a moment."
+    if isinstance(reason, (socket.gaierror, ConnectionError)) or any(
+            s in text for s in ("getaddrinfo failed", "Name or service not known", "Network is unreachable",
+                                "No address associated", "Temporary failure in name resolution")):
+        return ("Network error: cannot reach the server (%s). Check the internet connection, "
+                "firewall or proxy." % short)
+    return "Network error: %s" % short
+
+
+# --------------------------------------------------------------------------
+# Secrets kept outside projects.json
+#   github-token.dat  the GitHub token (one text line, same format as the Rust edition):
+#                       GRTTOKEN1 dpapi <hex>     hex of the Windows DPAPI blob of the UTF-8 token
+#                       GRTTOKEN1 plain <token>   the token as is (Linux / macOS, file mode 600)
+#   google-drive.dat  the Google Drive refresh token: the raw DPAPI blob on Windows (as the Rust
+#                     edition writes it), or "GRTTOKEN1 plain <token>" on Linux / macOS.
+# Older versions never read these files; they simply see no token.
+# --------------------------------------------------------------------------
+TOKEN_FILE = "github-token.dat"
+TOKEN_MAGIC = "GRTTOKEN1"
+IS_WINDOWS = sys.platform == "win32"
+_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
+
+
+def dpapi(data, encrypt):
+    """Windows DPAPI (CryptProtectData / CryptUnprotectData) through ctypes: the result can only be
+    opened again by the same Windows user. Returns bytes, or None when that fails or off Windows."""
+    if not IS_WINDOWS or not data:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        buf = ctypes.create_string_buffer(data, len(data))
+        src = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out = Blob()
+        fn = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
+        fn.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+        fn.restype = wintypes.BOOL
+        if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):  # 1 = never prompt
+            return None
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+    except Exception:  # noqa: BLE001 - no encryption available: the caller reports it
+        return None
+
+
+def platform_crypt():
+    """(protect, unprotect) of this system, or (None, None) where there is no system encryption."""
+    if IS_WINDOWS:
+        return (lambda b: dpapi(b, True)), (lambda b: dpapi(b, False))
+    return None, None
+
+
+def token_decode(text):
+    """What a token file holds: ("dpapi", bytes), ("plain", str) or None when it is not one."""
+    line = text.lstrip("﻿").split("\n", 1)[0].rstrip()
+    if not line.startswith(TOKEN_MAGIC + " "):
+        return None
+    rest = line[len(TOKEN_MAGIC) + 1:]
+    if rest.startswith("dpapi "):
+        h = rest[6:].strip()
+        return ("dpapi", bytes.fromhex(h)) if _HEX_RE.match(h) else None
+    if rest.startswith("plain "):
+        t = rest[6:].strip()
+        return ("plain", t) if t and len(t.encode("utf-8")) <= 400 else None
+    return None
+
+
+def token_load(directory, unprotect):
+    """("missing", ""), ("token", value) or ("unreadable", "") for another user / PC / damaged file."""
+    path = os.path.join(directory, TOKEN_FILE)
+    try:
+        with open(path, "rb") as f:
+            text = f.read(8192).decode("utf-8", "replace")
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError:
+        return "unreadable", ""
+    got = token_decode(text)
+    if got is None:
+        return "unreadable", ""
+    kind, value = got
+    if kind == "plain":
+        return "token", value
+    plain = unprotect(value) if unprotect else None
+    try:
+        value = plain.decode("utf-8") if plain else ""
+    except UnicodeDecodeError:
+        value = ""
+    return ("token", value) if value else ("unreadable", "")
+
+
+def _write_private(path, data):
+    """Write bytes to a new file that only this user can read, then move it into place."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            os.chmod(tmp, 0o600)   # no effect on Windows; the file may have existed with other rights
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def token_save(directory, token, protect, unprotect):
+    """Store the token (empty = remove the file). Returns None when done, else an error text.
+    The file is read back and compared before this counts as done."""
+    target = os.path.join(directory, TOKEN_FILE)
+    if not token:
+        try:
+            os.remove(target)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return str(e)
+        return None
+    if protect is not None:
+        blob = protect(token.encode("utf-8"))
+        if blob is None:
+            return "Windows could not encrypt the token."
+        text = "%s dpapi %s\n" % (TOKEN_MAGIC, blob.hex())
+    else:
+        text = "%s plain %s\n" % (TOKEN_MAGIC, token)
+    try:
+        _write_private(target, text.encode("utf-8"))
+    except OSError as e:
+        return str(e)
+    state, value = token_load(directory, unprotect)
+    return None if state == "token" and value == token else "The token file could not be read back."
+
+
+def token_startup(directory, legacy, protect, unprotect):
+    """What the app starts with. `legacy` is the token found inside projects.json (written by an
+    older version), or "". New versions never write a token there, so a non-empty one is the most
+    recent entry and wins over an existing token file. It is removed from projects.json only after
+    the file was written and read back ("moved"). Returns {"token", "moved", "note"}."""
+    legacy = (legacy or "").strip()
+    if legacy:
+        err = token_save(directory, legacy, protect, unprotect)
+        if err is None:
+            return {"token": legacy, "moved": True, "note": None}
+        return {"token": legacy, "moved": False,
+                "note": "The GitHub token could not be moved to %s (%s). It stays in projects.json for now."
+                        % (TOKEN_FILE, err)}
+    state, value = token_load(directory, unprotect)
+    if state == "token":
+        return {"token": value, "moved": False, "note": None}
+    if state == "unreadable":
+        return {"token": "", "moved": False,
+                "note": "The saved GitHub token (%s) could not be read here, it was saved by another "
+                        "Windows user or on another computer. Enter it again in Settings." % TOKEN_FILE}
+    return {"token": "", "moved": False, "note": None}
+
+
+PLAIN_PREFIX = (TOKEN_MAGIC + " plain ").encode("ascii")
+
+
+def secret_save(path, secret, protect):
+    """google-drive.dat: the raw DPAPI blob (Windows) or "GRTTOKEN1 plain <secret>"."""
+    if protect is not None:
+        blob = protect(secret.encode("utf-8"))
+        if blob is None:
+            raise OSError("Windows could not encrypt the sign-in.")
+        data = blob
+    else:
+        data = PLAIN_PREFIX + secret.encode("utf-8") + b"\n"
+    _write_private(path, data)
+
+
+def secret_load(path, unprotect):
+    """The secret saved by secret_save (or by the Rust edition), or None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(65536)
+    except OSError:
+        return None
+    if data.startswith(PLAIN_PREFIX):
+        return data[len(PLAIN_PREFIX):].decode("utf-8", "replace").strip() or None
+    plain = unprotect(data) if (unprotect and data) else None
+    try:
+        return plain.decode("utf-8") or None if plain else None
+    except UnicodeDecodeError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Google Drive backup (same files and formats as the Rust edition)
+#   google-oauth.json        client id / secret of the user's own Google Cloud project
+#   google-drive.dat         the refresh token, encrypted for this Windows user (see secret_save)
+#   google-drive-info.json   time and folder of the last backup made from this PC (nothing secret)
+# Backups are "GitHub Release Tracker/projects-YYYYMMDD-HHMMSS.json" in the user's Drive: the
+# Export JSON format 2 (no token), the last 10 are kept. The app only sees files it created
+# (scope drive.file). The browser sign-in uses a loopback address and PKCE.
+# --------------------------------------------------------------------------
+G_SCOPE = "https://www.googleapis.com/auth/drive.file"
+G_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+G_TOKEN_URL = "https://oauth2.googleapis.com/token"
+G_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+G_DRIVE = "https://www.googleapis.com/drive/v3"
+G_UPLOAD = "https://www.googleapis.com/upload/drive/v3"
+DRIVE_FOLDER_NAME = "GitHub Release Tracker"
+KEEP_BACKUPS = 10
+MAX_BACKUP_BYTES = 5 * 1024 * 1024
+G_BOUNDARY = "grt_boundary_7f3a91c2d4"
+G_CONFIG_FILE = "google-oauth.json"
+G_TOKEN_FILE = "google-drive.dat"
+G_INFO_FILE = "google-drive-info.json"
+
+
+class CloudError(Exception):
+    def __init__(self, msg, reauth=False):
+        Exception.__init__(self, msg)
+        self.msg, self.reauth = msg, reauth
+
+
+def urlopen_http(method, url, headers, body):
+    """One HTTPS request -> (status, body bytes). An HTTP error status is a normal answer; a request
+    that got no answer raises CloudError with a readable text."""
+    req = urllib.request.Request(url, data=body if body else None, headers=dict(headers), method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read(MAX_BACKUP_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read(MAX_BACKUP_BYTES + 1)
+        except OSError:
+            return e.code, b""
+    except urllib.error.URLError as e:
+        raise _cloud_net(network_error_text(e.reason))
+    except (TimeoutError, OSError) as e:
+        raise _cloud_net(network_error_text(e))
+
+
+def _cloud_net(text):
+    """Plain sentences for the two common 'no answer' cases."""
+    if "cannot reach the server" in text:
+        return CloudError("Could not connect to Google. Check your internet connection "
+                          "(or firewall / proxy) and try again.")
+    if "timed out" in text:
+        return CloudError("Google did not answer in time. Try again in a moment.")
+    return CloudError(text)
+
+
+def parse_client_config(text):
+    """google-oauth.json: {"client_id", "client_secret"} or the {"installed": {...}} file Google
+    lets you download for a Desktop client. Returns (client_id, client_secret); ValueError if bad."""
+    try:
+        v = json.loads(text.lstrip("﻿"))
+    except ValueError as e:
+        raise ValueError("not valid JSON: %s" % e)
+    o = v.get("installed", v) if isinstance(v, dict) else None
+    if not isinstance(o, dict):
+        raise ValueError("not a JSON object")
+    cid = str(o.get("client_id") or "").strip()
+    secret = str(o.get("client_secret") or "").strip()
+    if not cid.endswith(".apps.googleusercontent.com"):
+        raise ValueError("client_id is missing or does not look like a Google client id")
+    return cid, secret
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def pkce_pair(rand):
+    """(verifier, challenge) from 32 random bytes (RFC 7636, S256)."""
+    import hashlib
+    verifier = b64url(rand)
+    return verifier, b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+
+
+def google_auth_url(client_id, redirect, challenge, state):
+    return G_AUTH_URL + "?" + urllib.parse.urlencode([
+        ("client_id", client_id), ("redirect_uri", redirect), ("response_type", "code"),
+        ("scope", G_SCOPE), ("code_challenge", challenge), ("code_challenge_method", "S256"),
+        ("state", state), ("access_type", "offline"), ("prompt", "consent")], quote_via=urllib.parse.quote)
+
+
+_CLOSE_PAGE = ("<!doctype html><meta charset=utf-8><title>GitHub Release Tracker</title>"
+               "<body style=\"font-family:Segoe UI,sans-serif;margin:3em\"><h2>%s</h2>"
+               "<p>You can close this tab and return to the app.</p></body>")
+
+
+def wait_for_code(server, state, cancel, timeout):
+    """Waits for the browser to come back with ?code=...&state=... on the loopback `server`
+    (a listening socket). Other requests (favicon, port scanners, a wrong state) are answered and
+    ignored. `cancel` is a threading.Event."""
+    import time
+    end = time.monotonic() + timeout
+    server.settimeout(0.2)
+
+    def reply(conn, status, title):
+        body = (_CLOSE_PAGE % title).encode("utf-8")
+        head = ("HTTP/1.1 %s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\n"
+                "Connection: close\r\n\r\n" % (status, len(body))).encode("ascii")
+        try:
+            conn.sendall(head + body)
+        except OSError:
+            pass
+
+    while True:
+        if cancel.is_set():
+            raise CloudError("Sign-in cancelled.")
+        if time.monotonic() > end:
+            raise CloudError("Sign-in timed out. Try again.")
+        try:
+            conn, _ = server.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            raise CloudError("Sign-in cancelled.")
+        with conn:
+            conn.settimeout(2)
+            buf = b""
+            try:
+                while len(buf) < 16384 and b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(2048)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except OSError:
+                pass
+            line = buf.decode("latin-1").split("\r\n", 1)[0]
+            parts = line.split(" ")
+            target = parts[1] if len(parts) > 1 and parts[0] == "GET" else ""
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query)
+            got = lambda k: (query.get(k) or [None])[0]   # noqa: E731
+            if got("state") != state:
+                reply(conn, "404 Not Found", "Not found")
+                continue
+            if got("error"):
+                reply(conn, "200 OK", "Sign-in was not completed")
+                e = got("error")
+                raise CloudError("Sign-in was cancelled." if e == "access_denied"
+                                 else "Google refused the sign-in (%s)." % e)
+            if got("code"):
+                reply(conn, "200 OK", "Signed in")
+                return got("code")
+            reply(conn, "404 Not Found", "Not found")
+
+
+def _json_of(body):
+    try:
+        v = json.loads(body.decode("utf-8"))
+        return v if isinstance(v, (dict, list)) else {}
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def drive_http_error(status, body):
+    v = _json_of(body)
+    v = v if isinstance(v, dict) else {}
+    err = v.get("error")
+    detail = (err.get("message") if isinstance(err, dict) else None) or v.get("error_description") or ""
+    reason = ""
+    if isinstance(err, dict):
+        errs = err.get("errors")
+        if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+            reason = errs[0].get("reason") or ""
+    if status == 401:
+        return CloudError("Google sign-in expired. Connect again.", reauth=True)
+    if status == 403 and (reason == "accessNotConfigured" or "has not been used" in detail or "is disabled" in detail):
+        return CloudError("Google Drive API is not enabled in your Google Cloud project. "
+                          "Enable \"Google Drive API\" there and try again.")
+    if status == 403 and reason == "storageQuotaExceeded":
+        return CloudError("Your Google Drive is full.")
+    if status in (403, 429) and ("ate" in reason or "uota" in reason):
+        return CloudError("Google is limiting requests right now. Try later.")
+    if status >= 500:
+        return CloudError(server_down_text(status))
+    return CloudError("Google returned HTTP %d: %s" % (status, detail) if detail else "Google returned HTTP %d." % status)
+
+
+def _token_call(http, pairs):
+    body = urllib.parse.urlencode(pairs).encode("ascii")
+    status, raw = http("POST", G_TOKEN_URL, {"Content-Type": "application/x-www-form-urlencoded"}, body)
+    v = _json_of(raw)
+    v = v if isinstance(v, dict) else {}
+    if status != 200:
+        e = v.get("error") if isinstance(v.get("error"), str) else ""
+        if e == "invalid_grant":
+            raise CloudError("Google sign-in expired or was revoked. Connect again.", reauth=True)
+        if e in ("invalid_client", "unauthorized_client"):
+            raise CloudError("Google rejected the client id or secret in %s." % G_CONFIG_FILE)
+        if status >= 500:
+            raise drive_http_error(status, raw)
+        raise CloudError(("Google sign-in failed: %s %s" % (e, v.get("error_description") or "")).strip())
+    access = v.get("access_token") or ""
+    if not access:
+        raise CloudError("Google did not return an access token.")
+    return access, v.get("refresh_token")
+
+
+def exchange_code(http, client, code, verifier, redirect):
+    cid, secret = client
+    pairs = [("code", code), ("client_id", cid), ("redirect_uri", redirect),
+             ("grant_type", "authorization_code"), ("code_verifier", verifier)]
+    if secret:
+        pairs.append(("client_secret", secret))
+    return _token_call(http, pairs)
+
+
+def refresh_access(http, client, refresh):
+    cid, secret = client
+    pairs = [("refresh_token", refresh), ("client_id", cid), ("grant_type", "refresh_token")]
+    if secret:
+        pairs.append(("client_secret", secret))
+    return _token_call(http, pairs)[0]
+
+
+def revoke_token(http, refresh):
+    """Tells Google to forget this sign-in. Fine also when Google says it was already revoked or
+    expired (nothing left to revoke). Raises CloudError when Google could not be reached or did not
+    confirm: the caller then keeps the sign-in, so the access is not left behind unnoticed."""
+    status, raw = http("POST", G_REVOKE_URL, {"Content-Type": "application/x-www-form-urlencoded"},
+                       urllib.parse.urlencode([("token", refresh)]).encode("ascii"))
+    if status == 200:
+        return
+    v = _json_of(raw)
+    if status == 400 and isinstance(v, dict) and v.get("error") == "invalid_token":
+        return
+    if status >= 500:
+        raise drive_http_error(status, raw)
+    raise CloudError("Google did not confirm that the access was removed (HTTP %d)." % status)
+
+
+def sign_in(http, client, open_browser, cancel, timeout=300, rand=None):
+    """The whole browser sign-in. `open_browser(url)` is given the address to open.
+    Returns the refresh token."""
+    rand = rand or os.urandom
+    try:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(5)
+    except OSError as e:
+        raise CloudError("Could not open a local port for the sign-in: %s" % e)
+    try:
+        verifier, challenge = pkce_pair(rand(32))
+        state = b64url(rand(16))
+        redirect = "http://127.0.0.1:%d" % server.getsockname()[1]
+        open_browser(google_auth_url(client[0], redirect, challenge, state))
+        code = wait_for_code(server, state, cancel, timeout)
+    finally:
+        server.close()
+    _, refresh = exchange_code(http, client, code, verifier, redirect)
+    if not refresh:
+        raise CloudError("Google did not return a refresh token. Remove this app's access in your "
+                         "Google account and connect again.")
+    return refresh
+
+
+def _auth(access, extra=None):
+    h = {"Authorization": "Bearer " + access}
+    h.update(extra or {})
+    return h
+
+
+def _drive_json(http, access, method, url, body=None):
+    headers = _auth(access)
+    data = b""
+    if body is not None:
+        headers["Content-Type"] = "application/json; charset=UTF-8"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    status, raw = http(method, url, headers, data)
+    if not 200 <= status < 300:
+        raise drive_http_error(status, raw)
+    v = _json_of(raw)
+    return v if isinstance(v, dict) else {}
+
+
+def _q(text):
+    return urllib.parse.quote(text, safe="")
+
+
+def find_folder(http, access):
+    """Id of the backup folder, or None when there is none yet."""
+    q = "name='%s' and mimeType='application/vnd.google-apps.folder' and trashed=false" % DRIVE_FOLDER_NAME
+    v = _drive_json(http, access, "GET", "%s/files?q=%s&fields=%s&pageSize=10" % (G_DRIVE, _q(q), _q("files(id,name)")))
+    files = v.get("files")
+    if isinstance(files, list) and files and isinstance(files[0], dict) and isinstance(files[0].get("id"), str):
+        return files[0]["id"]
+    return None
+
+
+def folder_url(folder_id):
+    return "https://drive.google.com/drive/folders/" + _q(folder_id)
+
+
+def ensure_folder(http, access):
+    found = find_folder(http, access)
+    if found:
+        return found
+    v = _drive_json(http, access, "POST", G_DRIVE + "/files?fields=id",
+                    {"name": DRIVE_FOLDER_NAME, "mimeType": "application/vnd.google-apps.folder"})
+    if not isinstance(v.get("id"), str):
+        raise CloudError("Google Drive did not return a folder id.")
+    return v["id"]
+
+
+def backup_file_name(stamp):
+    return "projects-%s.json" % stamp
+
+
+BACKUP_NAME_RE = re.compile(r"^projects-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.json$")
+
+
+def backup_label(name):
+    """"2026-11-25 13:24:05" from a backup file name, or the name itself when it does not match."""
+    m = BACKUP_NAME_RE.match(name)
+    return "%s-%s-%s %s:%s:%s" % m.groups() if m else name
+
+
+def list_backups(http, access, folder):
+    """[(id, name)] of the backups in the folder, newest first (the names carry the time)."""
+    q = "'%s' in parents and trashed=false" % folder
+    v = _drive_json(http, access, "GET", "%s/files?q=%s&fields=%s&pageSize=200" % (G_DRIVE, _q(q), _q("files(id,name)")))
+    out = []
+    for f in v.get("files") or []:
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and isinstance(f.get("name"), str) \
+                and f["name"].startswith("projects-") and f["name"].endswith(".json"):
+            out.append((f["id"], f["name"]))
+    out.sort(key=lambda x: x[1], reverse=True)
+    return out
+
+
+def upload_backup(http, access, folder, name, content):
+    meta = json.dumps({"name": name, "parents": [folder], "mimeType": "application/json"}, ensure_ascii=False)
+    body = ("--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{m}\r\n"
+            "--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{c}\r\n--{b}--"
+            ).format(b=G_BOUNDARY, m=meta, c=content).encode("utf-8")
+    status, raw = http("POST", G_UPLOAD + "/files?uploadType=multipart&fields=id",
+                       _auth(access, {"Content-Type": "multipart/related; boundary=" + G_BOUNDARY}), body)
+    if not 200 <= status < 300:
+        raise drive_http_error(status, raw)
+    v = _json_of(raw)
+    if not (isinstance(v, dict) and isinstance(v.get("id"), str)):
+        raise CloudError("Google Drive did not confirm the upload.")
+    return v["id"]
+
+
+def download_backup(http, access, file_id):
+    status, raw = http("GET", "%s/files/%s?alt=media" % (G_DRIVE, _q(file_id)), _auth(access), b"")
+    if not 200 <= status < 300:
+        raise drive_http_error(status, raw)
+    if len(raw) > MAX_BACKUP_BYTES:
+        raise CloudError("The backup file is larger than 5 MB.")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CloudError("The backup file is not text.")
+
+
+def delete_drive_file(http, access, file_id):
+    status, raw = http("DELETE", "%s/files/%s" % (G_DRIVE, _q(file_id)), _auth(access), b"")
+    if not (200 <= status < 300 or status == 404):
+        raise drive_http_error(status, raw)
+
+
+def drive_backup(http, client, refresh, content, stamp):
+    """Uploads a new dated copy, then deletes the oldest ones beyond KEEP_BACKUPS. The upload comes
+    first, so a failure never costs an existing backup. Returns
+    {"name", "kept", "deleted", "folder"}."""
+    access = refresh_access(http, client, refresh)
+    folder = ensure_folder(http, access)
+    name = backup_file_name(stamp)
+    upload_backup(http, access, folder, name, content)
+    everything = list_backups(http, access, folder)
+    deleted = 0
+    for fid, _name in everything[KEEP_BACKUPS:]:
+        try:
+            delete_drive_file(http, access, fid)
+            deleted += 1
+        except CloudError:
+            pass
+    return {"name": name, "kept": min(len(everything), KEEP_BACKUPS), "deleted": deleted, "folder": folder}
+
+
+def drive_list(http, client, refresh):
+    access = refresh_access(http, client, refresh)
+    return list_backups(http, access, ensure_folder(http, access))
+
+
+def drive_open_folder(http, client, refresh):
+    """Browser address of the backup folder; None when it does not exist yet."""
+    found = find_folder(http, refresh_access(http, client, refresh))
+    return folder_url(found) if found else None
+
+
+def drive_fetch(http, client, refresh, file_id):
+    return download_backup(http, refresh_access(http, client, refresh), file_id)
+
+
+def parse_drive_info(text):
+    """google-drive-info.json read leniently: anything unusable is simply "nothing known"."""
+    try:
+        v = json.loads(text.lstrip("﻿"))
+    except ValueError:
+        v = None
+    v = v if isinstance(v, dict) else {}
+
+    def get(k, n):
+        x = v.get(k)
+        return x.strip()[:n] if isinstance(x, str) else ""
+    folder = get("folder", 200)
+    return {"last_backup": get("last_backup", 40),
+            "folder": folder if re.match(r"^[A-Za-z0-9_-]*$", folder) else ""}
+
+
+def last_backup_label(iso):
+    """"2026-12-04 14:49" from the stored time, or "" when there is none."""
+    return (iso or "")[:16].replace("T", " ")
+
+
+# --------------------------------------------------------------------------
 # GitHub API helpers
 # --------------------------------------------------------------------------
 class GitHubError(Exception):
@@ -339,9 +1014,9 @@ def api_get(path, token=""):
             raise GitHubError(server_down_text(e.code))
         raise GitHubError("GitHub returned HTTP %d." % e.code)
     except urllib.error.URLError as e:
-        raise GitHubError("Network error: %s" % e.reason)
+        raise GitHubError(network_error_text(e.reason))
     except (TimeoutError, OSError) as e:
-        raise GitHubError("Network error: %s" % e)
+        raise GitHubError(network_error_text(e))
     except ValueError:
         raise GitHubError("Unexpected response from GitHub.")
 
@@ -470,9 +1145,9 @@ def fetch_latest_from_feed(owner, repo):
             raise GitHubError("GitHub is rate-limiting the release feed (429). Try again later.")
         raise GitHubError("Release feed returned HTTP %d." % e.code)
     except urllib.error.URLError as e:
-        raise GitHubError("Network error: %s" % e.reason)
+        raise GitHubError(network_error_text(e.reason))
     except (TimeoutError, OSError) as e:
-        raise GitHubError("Network error: %s" % e)
+        raise GitHubError(network_error_text(e))
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
@@ -613,9 +1288,9 @@ def http_json(url):
             raise GitHubError(server_down_text(e.code))
         raise GitHubError("The server returned HTTP %d." % e.code)
     except urllib.error.URLError as e:
-        raise NetworkError("Network error: %s" % e.reason)
+        raise NetworkError(network_error_text(e.reason))
     except (TimeoutError, OSError) as e:
-        raise NetworkError("Network error: %s" % e)
+        raise NetworkError(network_error_text(e))
     if len(body) > MAX_BODY:
         raise GitHubError("The server's answer was too large.")
     try:
@@ -729,11 +1404,43 @@ def resolve_project(host, kind, segs, include_prereleases=True):
                         "GitLab, Gitea or Forgejo server." % host_label(host))
 
 
-def fetch_latest_for(p_host, p_kind, owner, repo, token, include_prereleases):
+def release_is_published(owner, repo, tag, token=""):
+    """Does the Release for this tag exist? True / False, or None when that cannot be told
+    (rate limit, network, ...). A draft does not count as published."""
+    try:
+        data = api_get("/repos/%s/%s/releases/tags/%s" % (owner, repo, urllib.parse.quote(tag, safe="")), token)
+    except NotFoundError:
+        return False
+    except GitHubError:
+        return None
+    return not (isinstance(data, dict) and data.get("draft") is True)
+
+
+def check_published(owner, repo, token, prev, latest):
+    """The release feed also lists tags that have no Release yet (a project may push the tag first
+    and publish the Release with notes and files hours later). Marks the newest feed entry
+    "unpublished" when it is such a bare tag. It costs one API call, and only when the entry is new
+    (differs from `prev`, the previous latest) or was a bare tag at the last check. If the answer
+    cannot be had, a new entry is shown as it is and a pending one stays pending."""
+    if not latest or latest.get("source") != "feed" or not latest.get("tag"):
+        return latest
+    prev = prev or {}
+    was_pending = bool(prev.get("unpublished")) and prev.get("tag") == latest["tag"]
+    is_new = not prev or (prev.get("id") != latest["id"] and prev.get("tag") != latest["tag"])
+    if not (is_new or was_pending):
+        return latest
+    published = release_is_published(owner, repo, latest["tag"], token)
+    latest = dict(latest)
+    latest["unpublished"] = was_pending if published is None else not published
+    return latest
+
+
+def fetch_latest_for(p_host, p_kind, owner, repo, token, include_prereleases, prev=None):
     """Latest release for a GitHub project (host "") or one on another host."""
     try:
         if not p_host:
-            return get_latest(owner, repo, token, include_prereleases)
+            return check_published(owner, repo, token, prev,
+                                   get_latest(owner, repo, token, include_prereleases))
         return fetch_latest_host(p_host, p_kind, owner, repo, include_prereleases)
     except NotFoundError:
         raise NotFoundError(NOT_FOUND_CHECK)
@@ -849,6 +1556,7 @@ def normalize_release(r, base, fallback):
         "url": safe_url(r.get("url"), base, fallback),
         "prerelease": bool(r.get("prerelease")),
         "source": source if source in ("release", "tag", "feed") else "release",
+        "unpublished": r.get("unpublished") is True,
     }
 
 
@@ -1104,7 +1812,11 @@ def write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
-def save_data(data):
+def save_data(data, keep_token=False):
+    """projects.json never holds the GitHub token (it lives in github-token.dat), except while a
+    move to that file has failed (keep_token): losing the token would be worse."""
+    if not keep_token and (data.get("settings") or {}).get("token"):
+        data = dict(data, settings=dict(data["settings"], token=""))
     write_json_atomic(DATA_FILE, data)
 
 
@@ -1119,6 +1831,42 @@ def has_update(p):
     return bool(latest) and latest.get("id") != p.get("seen_id")
 
 
+# Shown after the status when the newest entry is only a tag whose Release is not published yet.
+UNPUBLISHED_NOTE = "(release not published yet)"
+
+
+def release_label(p):
+    """Text of the "Current release" cell ("-" when there is no release)."""
+    latest = p.get("latest") or {}
+    s = latest.get("tag") or latest.get("name") or ""
+    if not s:
+        return "-"
+    if latest.get("source") == "tag" or latest.get("unpublished"):
+        s += " (tag)"
+    elif latest.get("prerelease"):
+        s += " (pre-release)"
+    return s
+
+
+def copy_version_text(projects):
+    """"Copy version": exactly what the Current release column shows, one line per project in the
+    given order. Returns (text, copied, skipped); projects without a release are skipped."""
+    lines = [release_label(p) for p in projects]
+    lines = [x for x in lines if x != "-"]
+    return "\n".join(lines), len(lines), len(projects) - len(lines)   # Tk turns \n into \r\n on Windows
+
+
+def copy_version_status(text, copied, skipped):
+    if copied == 0:
+        return "No release to copy."
+    if copied == 1 and skipped == 0:
+        return "Copied: " + text
+    msg = "Copied %d version(s)" % copied
+    if skipped:
+        msg += " (%d without a release skipped)" % skipped
+    return msg + "."
+
+
 def status_text(p):
     if p.get("error"):
         return "Error: " + p["error"]
@@ -1128,8 +1876,10 @@ def status_text(p):
     if has_update(p):
         old = p.get("seen_tag")
         new = latest.get("tag") or latest.get("name") or "new release"
-        return "Update available: %s -> %s" % (old, new) if old else "Update available: " + new
-    return "Up to date"
+        text = "Update available: %s -> %s" % (old, new) if old else "Update available: " + new
+    else:
+        text = "Up to date"
+    return text + " " + UNPUBLISHED_NOTE if latest.get("unpublished") else text
 
 
 def status_kind(p):
@@ -1355,6 +2105,14 @@ class App(tk.Tk):
         self._hsb_shown = False
         self._xorg = 2
         self.data = load_data()
+        # The token lives in github-token.dat, not in projects.json. A token found in projects.json
+        # (older version) is moved there; it leaves projects.json only once the file is verified.
+        self.data_dir = os.path.dirname(DATA_FILE)
+        self.crypt = platform_crypt()
+        st = token_startup(self.data_dir, self.data["settings"].get("token", ""), *self.crypt)
+        self.data["settings"]["token"] = st["token"]
+        self.token_in_json = bool(st["token"]) and not st["moved"] and bool(st["note"])
+        self._startup_note = st["note"]
         self.theme_name = self.data["settings"].get("theme") or system_theme()
         self.sort_col = self.data["settings"].get("sort_col") or ""
         self.sort_asc = self.data["settings"].get("sort_asc") is not False
@@ -1392,6 +2150,10 @@ class App(tk.Tk):
         self.bind("<Configure>", self._track_window, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
+        if st["moved"]:
+            self.persist()   # rewrite projects.json without the token
+        if self._startup_note:
+            self.after(300, lambda: messagebox.showwarning(APP_NAME, self._startup_note, parent=self))
         if self.data["settings"].get("check_on_launch") and self.data["projects"]:
             self.after(400, self.check_updates)
 
@@ -1466,7 +2228,8 @@ class App(tk.Tk):
         self.filter_entry.bind("<Escape>", lambda e: self.clear_filter())
         self.filter_text.trace_add("write", lambda *a: self._schedule_filter())
         self.kind_label = tk.StringVar(value="Show: All projects")
-        self.kind_button = ttk.Menubutton(flt, textvariable=self.kind_label, width=24)
+        self.kind_button = ttk.Menubutton(flt, textvariable=self.kind_label, width=26)
+        self._btn_icons.append((self.kind_button, "filter"))
         self.kind_menu = tk.Menu(self.kind_button, tearoff=0)
         for value, text in STATUS_FILTERS:
             self.kind_menu.add_radiobutton(label=text, value=value, variable=self.filter_kind,
@@ -1477,6 +2240,7 @@ class App(tk.Tk):
         self.kind_button.pack(side="left")
         self.btn_clear = ttk.Button(flt, text="Clear", command=self.clear_filter)
         self.btn_clear.pack(side="left", padx=(8, 0))
+        self._btn_icons.append((self.btn_clear, "clear"))
         self.count_var = tk.StringVar()
         ttk.Label(flt, textvariable=self.count_var, style="Sub.TLabel", width=14, anchor="e").pack(side="left", padx=(8, 0))
         self.bind("<Control-f>", lambda e: self._focus_filter())
@@ -1488,11 +2252,11 @@ class App(tk.Tk):
         self.tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended")
         heads = [
             ("name", "Project", 230, 120),
-            ("repo", "Repository", 250, 120),
+            ("repo", "Repository", 230, 120),
             ("source", "Source", 125, 95),         # wide enough for the sort arrow
             ("release", "Current release", 150, 90),
             ("published", "Published", 125, 115),  # wide enough for the sort arrow
-            ("status", "Status", 260, 120),
+            ("status", "Status", 300, 120),
             ("checked", "Last checked", 140, 110),
         ]
         self.head_text = {cid: text for cid, text, _w, _mw in heads}
@@ -1522,6 +2286,8 @@ class App(tk.Tk):
         self.tree.bind("<Button-3>", self._popup)
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
         self.tree.bind("<F2>", lambda e: self.rename_selected())
+        self.tree.bind("<Control-c>", lambda e: self.copy_version() or "break")
+        self.tree.bind("<Control-C>", lambda e: self.copy_version() or "break")
         self.tree.bind("<Control-a>", lambda e: self._select_all_rows())
         self.tree.bind("<Control-A>", lambda e: self._select_all_rows())
         self.tree.bind("<Button-1>", self._on_tree_click, add="+")
@@ -1545,6 +2311,7 @@ class App(tk.Tk):
         self.menu.add_command(label="Open release page", command=self.open_release)
         self.menu.add_command(label="Open repository", command=self.open_repo)
         self.menu.add_command(label="Check selected", command=self.check_selected)
+        self.menu.add_command(label="Copy version", command=self.copy_version)
         self.menu.add_command(label="Mark as seen", command=self.mark_seen)
         self.menu.add_separator()
         self.menu.add_command(label="Add to favorites", command=self.toggle_favorite)
@@ -1652,7 +2419,7 @@ class App(tk.Tk):
             if normal is None or grey is None:
                 continue
             self._icon_refs += [normal, grey]
-            icon_only = not str(btn.cget("text"))
+            icon_only = not str(btn.cget("text")) and not str(btn.cget("textvariable"))
             btn.configure(image=(normal, "disabled", grey), compound="image" if icon_only else "left")
 
     # ---- column widths ---------------------------------------------------
@@ -2053,6 +2820,14 @@ class App(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(self.status.get())
 
+    def store_token(self, value):
+        """Keep the GitHub token in github-token.dat. Returns an error text, or None when done."""
+        value = (value or "").strip()
+        err = token_save(self.data_dir, value, *self.crypt)
+        self.data["settings"]["token"] = value
+        self.token_in_json = bool(err) and bool(value)
+        return err
+
     def token(self):
         return (self.data["settings"].get("token") or "").strip()
 
@@ -2093,7 +2868,7 @@ class App(tk.Tk):
 
     def persist(self):
         try:
-            save_data(self.data)
+            save_data(self.data, self.token_in_json)
         except OSError as e:
             messagebox.showerror(APP_NAME, "Could not save projects.json:\n%s" % e)
 
@@ -2184,11 +2959,7 @@ class App(tk.Tk):
                            else "%d project%s" % (total, "" if total == 1 else "s"))
         for p in projects:
             latest = p.get("latest") or {}
-            release = latest.get("tag") or latest.get("name") or ""
-            if latest.get("source") == "tag":
-                release += " (tag)"
-            elif latest.get("prerelease"):
-                release += " (pre-release)"
+            release = release_label(p)
             tag = status_kind(p)
             tag = "" if tag == "ok" else tag
             checked = (p.get("last_checked") or "")[:16].replace("T", " ")
@@ -2196,7 +2967,7 @@ class App(tk.Tk):
                 star_name(p),
                 repo_path(p),
                 source_label(p),
-                release or "-",
+                release,
                 (latest.get("published_at") or "")[:10] or "-",
                 status_text(p),
                 checked or "never",
@@ -2277,7 +3048,7 @@ class App(tk.Tk):
         def work():
             if host:   # another host: public repositories only, official releases only
                 return resolve_project(host, kind, segs, True)
-            latest = get_latest(owner, repo, token, True)
+            latest = check_published(owner, repo, token, None, get_latest(owner, repo, token, True))
             try:
                 info = fetch_repo_info(owner, repo, token)
             except NotFoundError:
@@ -2336,14 +3107,14 @@ class App(tk.Tk):
             return
         token = self.token()
         snapshot = [(p.get("host") or "", p.get("kind"), p["owner"], p["repo"], bool(p.get("include_prereleases")),
-                     project_key(p)) for p in projects]
+                     project_key(p), p.get("latest")) for p in projects]
         self.set_busy(True, "Checking %d project(s) ..." % len(snapshot))
 
         def work():
             out, limit = [], ""
-            for host, kind, owner, repo, inc, key in snapshot:
+            for host, kind, owner, repo, inc, key, prev in snapshot:
                 try:
-                    out.append((key, fetch_latest_for(host, kind, owner, repo, token, inc), None))
+                    out.append((key, fetch_latest_for(host, kind, owner, repo, token, inc, prev), None))
                 except RateLimitError as e:
                     limit = str(e)   # a limit for the whole run, not an error of this project
                     break            # no point continuing
@@ -2397,6 +3168,19 @@ class App(tk.Tk):
         self.persist()
         self.render()
         self.set_status("Marked %d project(s) as seen." % n if n else "No updates to mark in the selection.")
+
+    def copy_version(self):
+        """Right-click > Copy version / Ctrl+C: the "Current release" text of the selected projects
+        (always the latest release), one line per project."""
+        sel = self.selected_projects()
+        if not sel:
+            self.set_status("Select one or more projects first.")
+            return
+        text, copied, skipped = copy_version_text(sel)
+        if copied:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        self.set_status(copy_version_status(text, copied, skipped))
 
     def open_release(self):
         sel = self.selected_projects()
@@ -2464,16 +3248,28 @@ class App(tk.Tk):
             if os.path.getsize(path) > MAX_IMPORT_BYTES:
                 raise ValueError("The file is larger than 5 MB.")
             with open(path, "r", encoding="utf-8-sig") as f:
-                raw = json.load(f)
-        except (OSError, ValueError, RecursionError) as e:
+                text = f.read()
+        except (OSError, ValueError) as e:
             messagebox.showerror(APP_NAME, "Could not read that file as JSON:\n%s" % e)
+            return
+        self.import_text(text)
+
+    def import_text(self, text, parent=None):
+        """Import a project list given as JSON text (a file, or a backup from Google Drive): same
+        checks and the same Merge / Replace question."""
+        try:
+            if len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
+                raise ValueError("The file is larger than 5 MB.")
+            raw = json.loads(text.lstrip("\ufeff"))
+        except (ValueError, RecursionError) as e:
+            messagebox.showerror(APP_NAME, "Could not read that file as JSON:\n%s" % e, parent=parent)
             return
         projects, skipped = parse_import(raw)
         if projects is None:
-            messagebox.showerror(APP_NAME, "This file has no project list.")
+            messagebox.showerror(APP_NAME, "This file has no project list.", parent=parent)
             return
         if not projects:
-            messagebox.showerror(APP_NAME, "No valid projects found in this file.")
+            messagebox.showerror(APP_NAME, "No valid projects found in this file.", parent=parent)
             return
         note = " (%d entries skipped as invalid or duplicate)" % skipped if skipped else ""
         choice = messagebox.askyesnocancel(
@@ -2481,7 +3277,7 @@ class App(tk.Tk):
             "Found %d project(s)%s.\n\n"
             "Yes = Merge: keep your current list and add the new ones\n"
             "No = Replace: discard your current list and use this file\n"
-            "Cancel = do nothing" % (len(projects), note))
+            "Cancel = do nothing" % (len(projects), note), parent=parent)
         if choice is None:
             return
         if choice:
@@ -2512,6 +3308,316 @@ class App(tk.Tk):
             return
         self.set_status("Exported %d project(s) to %s (token not included)." % (len(self.data["projects"]), path))
 
+    # ---- Google Drive backup ----------------------------------------------
+    def drive_client(self):
+        """(client_id, client_secret) from google-oauth.json (next to projects.json, then next to
+        the app), or an error text."""
+        here = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+        for folder in (self.data_dir, here):
+            path = os.path.join(folder, G_CONFIG_FILE)
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    text = f.read(65536)
+            except OSError:
+                continue
+            try:
+                return parse_client_config(text), None
+            except ValueError as e:
+                return None, "%s is not usable: %s." % (G_CONFIG_FILE, e)
+        return None, ("%s was not found next to the app. See \"Google Drive backup\" in the README "
+                      "for the one-time setup." % G_CONFIG_FILE)
+
+    def drive_refresh(self):
+        return secret_load(os.path.join(self.data_dir, G_TOKEN_FILE), self.crypt[1])
+
+    def drive_info(self):
+        try:
+            with open(os.path.join(self.data_dir, G_INFO_FILE), "r", encoding="utf-8") as f:
+                return parse_drive_info(f.read(8192))
+        except OSError:
+            return parse_drive_info("")
+
+    def drive_write_info(self, last_backup, folder):
+        try:
+            write_json_atomic(os.path.join(self.data_dir, G_INFO_FILE),
+                              {"last_backup": last_backup, "folder": folder})
+        except OSError:
+            pass
+
+    def drive_forget(self, token=True, info=False):
+        names = ([G_TOKEN_FILE] if token else []) + ([G_INFO_FILE] if info else [])
+        for name in names:
+            try:
+                os.remove(os.path.join(self.data_dir, name))
+            except OSError:
+                pass
+
+    def open_drive(self, parent):
+        c = THEMES[self.theme_name]
+        win = tk.Toplevel(parent)
+        win.title("Google Drive backup")
+        win.configure(bg=c["bg"])
+        win.transient(parent)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Keep dated copies of your project list in your own Google Drive.").grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        # room for 4 lines: the text wraps differently at every DPI and font size
+        status = ttk.Label(body, wraplength=self.px(420), justify="left", anchor="nw")
+        status.grid(row=1, column=0, columnspan=3, sticky="nw", pady=(8, 8))
+        status.configure(width=58)
+        b_conn = ttk.Button(body, text="Connect")
+        b_back = ttk.Button(body, text="Back up now")
+        b_rest = ttk.Button(body, text="Restore...")
+        b_fold = ttk.Button(body, text="Open Drive folder")
+        b_conn.grid(row=2, column=0, sticky="we", padx=(0, 6))
+        b_back.grid(row=2, column=1, sticky="we", padx=(0, 6))
+        b_rest.grid(row=2, column=2, sticky="we")
+        b_fold.grid(row=3, column=0, sticky="we", padx=(0, 6), pady=(6, 0))
+        for col in range(3):
+            body.columnconfigure(col, weight=1, uniform="b")
+        ttk.Label(body, style="Sub.TLabel", wraplength=self.px(420), justify="left",
+                  text="Only files this app creates are visible to it. The last 10 backups are kept. "
+                       "The sign-in is stored encrypted for your Windows user (google-drive.dat) "
+                       "and is never part of a backup.").grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        ttk.Button(body, text="Close", command=lambda: close()).grid(row=5, column=2, sticky="e", pady=(12, 0))
+
+        box = {"busy": False, "alive": True, "box": queue.Queue(), "cancel": threading.Event(), "text": None}
+
+        def refresh(text=None):
+            client, cerr = self.drive_client()
+            connected = self.drive_refresh() is not None
+            shown = text
+            if shown is None:
+                if cerr:
+                    shown = cerr
+                elif connected:
+                    last = last_backup_label(self.drive_info()["last_backup"])
+                    shown = ("Connected to Google Drive. Backups go to the folder \"%s\".\n%s" % (
+                        DRIVE_FOLDER_NAME, "Last backup from this PC: %s." % last if last
+                        else "No backup made from this PC yet."))
+                else:
+                    shown = "Not connected. Click Connect to sign in with your Google account in the browser."
+            status.configure(text=shown)
+            idle = not box["busy"]
+            b_conn.configure(text="Disconnect" if connected else "Connect",
+                             state="normal" if (client or connected) and idle else "disabled")  # Disconnect needs no config
+            b_fold.configure(state="normal" if connected and idle else "disabled")
+            ok = "normal" if client and connected and idle else "disabled"
+            b_back.configure(state=ok)
+            b_rest.configure(state=ok)
+
+        def finish(kind, value):
+            """Runs in the window's thread when the worker is done."""
+            box["busy"] = False
+            if kind == "error":
+                if value.reauth:
+                    self.drive_forget()
+                box["text"] = None
+                refresh(value.msg)
+                return
+            if kind == "connected":
+                try:
+                    secret_save(os.path.join(self.data_dir, G_TOKEN_FILE), value, self.crypt[0])
+                    refresh("Connected. You can back up now.")
+                except OSError as e:
+                    refresh("Signed in, but the sign-in could not be saved: %s" % e)
+            elif kind == "revoked":
+                self.drive_forget(True, True)
+                refresh("Disconnected. Google was told to remove this app's access.")
+            elif kind == "revoke_failed":
+                refresh("%s Nothing was changed: the app is still connected. Try again when you are online, "
+                        "or remove \"GitHub Release Tracker\" in your Google account under "
+                        "Security > Third-party access." % value.msg)
+            elif kind == "folder":
+                if value:
+                    webbrowser.open(value)
+                    box["text"] = None
+                    refresh()
+                else:
+                    refresh("There is no backup folder in your Google Drive yet. Click Back up now first.")
+            elif kind == "backed":
+                self.drive_write_info(datetime.now().isoformat(timespec="seconds"), value["folder"])
+                text = "Backed up as %s (%d backup(s) kept%s)." % (
+                    value["name"], value["kept"],
+                    ", %d older removed" % value["deleted"] if value["deleted"] else "")
+                self.set_status(text)
+                refresh(text)
+            elif kind == "listed":
+                if not value:
+                    refresh("No backups found in your Google Drive yet.")
+                    return
+                refresh("Choose the backup to restore...")
+                chosen = self.pick_backup(win, value)
+                if chosen is None:
+                    box["text"] = None
+                    refresh()
+                    return
+                client, _e = self.drive_client()
+                refresh_token = self.drive_refresh()
+                if not client or not refresh_token:
+                    box["text"] = None
+                    refresh()
+                    return
+                label = backup_label(chosen[1])
+                start("Downloading the backup of %s..." % label,
+                      lambda: ("fetched", (label, drive_fetch(urlopen_http, client, refresh_token, chosen[0]))))
+            elif kind == "fetched":
+                label, text = value
+                refresh("Downloaded the backup of %s." % label)
+                self.import_text(text, parent=win)   # same checks and Merge / Replace question as Import
+                box["text"] = None
+                refresh()
+
+        def poll():
+            if not box["alive"]:
+                return
+            try:
+                kind, value = box["box"].get_nowait()
+            except queue.Empty:
+                win.after(150, poll)
+                return
+            try:
+                finish(kind, value)
+            finally:
+                if box["alive"]:
+                    win.after(150, poll)
+
+        def start(text, work):
+            box["busy"] = True
+            box["cancel"].clear()
+            refresh(text)
+
+            def target():
+                try:
+                    result = work()
+                except CloudError as e:
+                    result = ("error", e)
+                except Exception as e:  # noqa: BLE001 - shown in the window
+                    result = ("error", CloudError("Unexpected error: %s" % e))
+                box["box"].put(result)
+            threading.Thread(target=target, daemon=True).start()
+
+        def on_connect():
+            if box["busy"]:
+                return
+            refresh_token = self.drive_refresh()
+            if refresh_token:   # Disconnect: Google is told first, so the access does not stay behind unnoticed
+                def work():
+                    try:
+                        revoke_token(urlopen_http, refresh_token)
+                    except CloudError as e:
+                        return ("revoke_failed", e)
+                    return ("revoked", None)
+                start("Disconnecting: telling Google to remove this app's access...", work)
+                return
+            client, cerr = self.drive_client()
+            if not client:
+                refresh(cerr)
+                return
+            start("Waiting for the sign-in in your browser... (closing this window cancels it)",
+                  lambda: ("connected", sign_in(urlopen_http, client, webbrowser.open, box["cancel"])))
+
+        def on_backup():
+            if box["busy"]:
+                return
+            client, cerr = self.drive_client()
+            refresh_token = self.drive_refresh()
+            if not client or not refresh_token:
+                refresh(cerr)
+                return
+            if not self.data["projects"]:
+                refresh("There are no projects to back up yet.")
+                return
+            content = json.dumps(build_export(self.data["projects"]), indent=2, ensure_ascii=False)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            start("Backing up to Google Drive...",
+                  lambda: ("backed", drive_backup(urlopen_http, client, refresh_token, content, stamp)))
+
+        def on_restore():
+            if box["busy"]:
+                return
+            client, cerr = self.drive_client()
+            refresh_token = self.drive_refresh()
+            if not client or not refresh_token:
+                refresh(cerr)
+                return
+            start("Looking for backups...", lambda: ("listed", drive_list(urlopen_http, client, refresh_token)))
+
+        def on_folder():
+            if box["busy"]:
+                return
+            known = self.drive_info()["folder"]
+            if known:
+                webbrowser.open(folder_url(known))
+                return
+            client, cerr = self.drive_client()
+            refresh_token = self.drive_refresh()
+            if not client or not refresh_token:
+                refresh(cerr)
+                return
+            start("Looking for the backup folder...",
+                  lambda: ("folder", drive_open_folder(urlopen_http, client, refresh_token)))
+
+        def close():
+            box["alive"] = False
+            box["cancel"].set()
+            win.destroy()
+
+        b_conn.configure(command=on_connect)
+        b_back.configure(command=on_backup)
+        b_rest.configure(command=on_restore)
+        b_fold.configure(command=on_folder)
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        self._drive_box = box   # for tests
+        self._drive_buttons = {"connect": b_conn, "backup": b_back, "restore": b_rest, "folder": b_fold,
+                               "status": status}
+        refresh()
+        set_titlebar_dark(win, self.theme_name == "dark")
+        win.after(150, poll)
+        win.grab_set()
+
+    def pick_backup(self, parent, backups):
+        """Modal list of backups (newest first); returns the chosen (id, name) or None."""
+        c = THEMES[self.theme_name]
+        win = tk.Toplevel(parent)
+        win.title("Restore from Google Drive")
+        win.configure(bg=c["bg"])
+        win.transient(parent)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Choose the backup to restore:").pack(anchor="w")
+        lb = tk.Listbox(body, height=min(max(len(backups), 3), 10), width=34, exportselection=False,
+                        bg=c["bg"], fg=c["fg"], highlightthickness=1, relief="flat")
+        for i, (_id, name) in enumerate(backups):
+            lb.insert("end", backup_label(name) + ("  (newest)" if i == 0 else ""))
+        lb.selection_set(0)
+        lb.pack(fill="x", pady=8)
+        result = {"pick": None}
+
+        def ok(_e=None):
+            sel = lb.curselection()
+            if sel:
+                result["pick"] = backups[sel[0]]
+            win.destroy()
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(row, text="Restore", command=ok).pack(side="right", padx=(0, 8))
+        lb.bind("<Double-1>", ok)
+        lb.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self._pick_win, self._pick_ok = win, ok   # for tests
+        set_titlebar_dark(win, self.theme_name == "dark")
+        win.grab_set()
+        lb.focus_set()
+        if not getattr(self, "_pick_nowait", False):
+            win.wait_window()
+        return result["pick"]
+
     # ---- settings --------------------------------------------------------
     def open_settings(self):
         c = THEMES[self.theme_name]
@@ -2531,22 +3637,27 @@ class App(tk.Tk):
         ttk.Label(body, style="Sub.TLabel", wraplength=420, justify="left",
                   text="Not needed for normal use: releases are read from GitHub's public feed. "
                        "A token only helps if the feed is blocked or for stable-only mode. "
-                       "It is stored in plain text in projects.json and is never written to "
-                       "exported files.").grid(row=2, column=0, sticky="w", pady=(0, 10))
+                       "It is stored encrypted in github-token.dat next to projects.json "
+                       "(on Linux and macOS as a plain file only you can read) and is never "
+                       "written to exported files or backups.").grid(row=2, column=0, sticky="w", pady=(0, 10))
         launch = tk.BooleanVar(value=bool(self.data["settings"].get("check_on_launch")))
         ttk.Checkbutton(body, text="Check for updates when the app starts", variable=launch).grid(
             row=3, column=0, sticky="w")
 
         def save():
-            self.data["settings"]["token"] = tok.get().strip()
+            err = self.store_token(tok.get())
             self.data["settings"]["check_on_launch"] = launch.get()
             self.persist()
             win.destroy()
+            if err:
+                messagebox.showwarning(APP_NAME, "The token could not be saved to %s (%s).\n"
+                                       "It is kept in projects.json for now." % (TOKEN_FILE, err), parent=self)
             self.set_status("Settings saved.")
 
         btns = ttk.Frame(body)
         btns.grid(row=4, column=0, sticky="we", pady=(12, 0))
         ttk.Button(btns, text="About", command=lambda: self.show_about(win)).pack(side="left")
+        ttk.Button(btns, text="Drive backup...", command=lambda: self.open_drive(win)).pack(side="left", padx=(8, 0))
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
         ttk.Button(btns, text="Save", command=save).pack(side="right", padx=(0, 8))
         set_titlebar_dark(win, self.theme_name == "dark")

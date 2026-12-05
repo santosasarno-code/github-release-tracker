@@ -22,6 +22,9 @@ Aplikasi Windows portable berukuran kecil untuk memantau release terbaru dari pr
 - **Filter** daftar: ketik di kotak pencarian (Ctrl+F untuk pindah ke sana, Esc untuk mengosongkan) agar hanya proyek yang namanya atau repositorinya memuat semua kata yang diketik yang tampil, dan/atau pilih *Show:* All projects / ★ Favorites / Updates available / Errors / Up to date / No releases. Ini hanya mengubah tampilan; tidak ada yang dihapus atau disimpan berbeda. Kotak menampilkan "n of m".
 - **Favorit**: klik kanan > *Add to favorites* (bisa untuk beberapa baris terpilih; menjadi *Remove from favorites* jika semua yang dipilih sudah favorit). Favorit diberi ★ sebelum nama; bintang hanya tampilan, jadi ganti nama, pengurutan, dan pencarian memakai nama biasa. Tampilkan hanya favorit lewat *Show:* ★ Favorites.
 - **Check selected** (klik kanan): cek ulang hanya proyek yang dipilih. *Check for updates* tetap mengecek semuanya.
+- **Copy version** (klik kanan, atau **Ctrl+C**): menyalin teks *Current release* dari proyek yang dipilih, satu baris per proyek (misalnya `v1.2.3`, `v1.2.3 (pre-release)` atau `v1.2.3 (tag)`). Proyek tanpa rilis dilewati.
+- Proyek yang **mendorong tag sebelum Release dipublikasikan** menampilkan `(tag)` dan `(release not published yet)` sampai Release-nya ada, lalu diperbarui sendiri.
+- **Backup Google Drive** (Settings > Drive backup...): salinan berdatum daftar proyek di Drive Anda sendiri, format sama dengan edisi Rust.
 - Proyek yang repositorinya **dihapus atau dijadikan private** menampilkan error merah *Not found (deleted or private)*, rilis terakhir tetap tersimpan, dan pulih sendiri jika repositorinya kembali. Server yang sedang down menampilkan *Server down (HTTP 5xx). Try later.*
 - Saat **batas API GitHub** tercapai, pengecekan berhenti, tidak ada proyek yang ditandai error, dan bar status menyebut berapa proyek yang belum dicek serta kapan batas direset. Isi token di Settings untuk batas lebih tinggi.
 - Jendela **mengingat ukuran, posisi (termasuk monitor) dan status maximize**. Jika monitor itu sudah tidak ada, jendela dibuka di monitor utama. Untuk mereset, tutup aplikasi lalu hapus entri `"window"` di bawah `"settings"` pada `projects.json`.
@@ -64,7 +67,8 @@ Hanya baris yang terlihat yang terpilih, jadi saat filter aktif, *Remove* dan *M
 | Simpan / batalkan ganti nama | **Enter** / **Esc** |
 | Membuka halaman rilis | Klik dua kali di kolom mana pun kecuali **Project**, atau *Open release page* |
 | Menghapus proyek terpilih | **Delete**, atau *Remove* (selalu bertanya dulu) |
-| Menu baris | **Klik kanan** baris: Open release page, Open repository, Check selected, Mark as seen, Add to favorites, Rename, Reset name, Include pre-releases, Remove. Klik kanan pada baris yang belum terpilih akan memilihnya dulu |
+| Salin teks rilis saat ini | **Ctrl+C**, atau klik kanan > *Copy version* |
+| Menu baris | **Klik kanan** baris: Open release page, Open repository, Check selected, Copy version, Mark as seen, Add to favorites, Rename, Reset name, Include pre-releases, Remove. Klik kanan pada baris yang belum terpilih akan memilihnya dulu |
 
 ### Daftar dan jendela
 | Aksi | Cara |
@@ -157,7 +161,13 @@ pyinstaller --onefile --windowed --icon icon.ico --name GitHubReleaseTracker git
 - Daftar Anda disimpan di `projects.json` **di sebelah file `.exe`**. Kalau folder itu hanya-baca (misalnya `Program Files`), aplikasi memakai `%APPDATA%\GitHubReleaseTracker`.
 - **Export** menulis file `.json` terpisah untuk cadangan atau pindah ke PC lain. **Import** membacanya kembali (dan juga bisa membaca `projects.json` dari build lama).
 - **Nama kustom ikut terbawa di file.** Kalau Anda mengganti nama proyek lalu membagikan hasil Export, **Import** di PC orang lain menampilkan nama Anda untuk proyek yang belum mereka punya. Untuk proyek yang sudah mereka punya, **Merge** membiarkan entri dan nama mereka apa adanya (nama Anda tidak diterapkan); **Replace** mengganti seluruh daftar mereka dengan isi file, termasuk namanya. File hasil Export v1.1.0 tetap bisa di-import di versi lama, tetapi nama kustomnya dibuang.
-- Di Settings ada kolom token GitHub (opsional). Token **tidak diperlukan** untuk pemakaian normal. Kalau Anda mengisinya, token disimpan **sebagai teks biasa** di `projects.json`, jadi jangan bagikan atau unggah file itu. File hasil Export tidak pernah berisi token.
+- Di Settings ada kolom token GitHub (opsional). Token **tidak diperlukan** untuk pemakaian normal. Kalau Anda mengisinya, token disimpan di `github-token.dat` di sebelah `projects.json` (bukan di dalamnya): terenkripsi untuk user Windows Anda dengan DPAPI, atau, di Linux / macOS yang tidak punya enkripsi sistem, sebagai file biasa yang hanya bisa dibaca Anda. Token tidak pernah diekspor atau dimasukkan ke backup. Token dari `projects.json` versi lama dipindahkan otomatis ke sana. File itu tidak berguna di PC atau user Windows lain (isi token lagi). Edisi Rust (2.5.0 ke atas) memakai file yang sama.
+
+## Backup Google Drive
+
+Settings > **Drive backup...** menyimpan salinan berdatum dari daftar proyek di Google Drive Anda sendiri (folder `GitHub Release Tracker`, 10 terakhir disimpan), jadi PC yang hilang tidak menghilangkan daftar. Manual: **Back up now**, **Restore...** (pilih satu, lalu Merge atau Replace seperti Import) dan **Open Drive folder**. Cara kerjanya sama persis dengan [edisi Rust](https://github.com/santosasarno-code/github-release-tracker-rs/blob/main/README.id.md#backup-google-drive) dan format file backup-nya sama, jadi kedua edisi bisa memulihkan backup satu sama lain. Aplikasi hanya melihat file yang dibuatnya sendiri (scope `drive.file`), dan token GitHub tidak pernah ada di backup.
+
+Anda perlu membuat "OAuth client" Google Cloud gratis sendiri satu kali (tipe **Desktop app**, Google Drive API diaktifkan, akun Anda ditambahkan sebagai test user). Panduan langkah demi langkah, catatan menjaga file tetap aman dan tabel masalah ada di [README edisi Rust](https://github.com/santosasarno-code/github-release-tracker-rs/blob/main/README.id.md#setup-satu-kali). Simpan JSON yang diunduh sebagai `google-oauth.json` di sebelah `projects.json`. Sign-in disimpan di `google-drive.dat` (terenkripsi untuk user Windows Anda; tidak berguna di PC lain: klik Connect lagi). **Disconnect** meminta Google mencabut akses, lalu menghapus sign-in lokal. Aplikasi membuka port lokal sementara (`127.0.0.1`) hanya untuk menerima jawaban Google saat Connect.
 
 ## Keterbatasan
 
@@ -192,6 +202,8 @@ pyinstaller --onefile --windowed --icon icon.ico --name GitHubReleaseTracker git
 | "Not found" saat menambah proyek | Periksa ejaannya. Repository privat tidak didukung tanpa token. |
 | Peringatan Windows SmartScreen / antivirus | Lihat catatan di bagian *Memakai `.exe`*. |
 | Proyek menampilkan "No releases published" | Repository belum punya GitHub Release maupun tag. |
+| Proyek menampilkan `(release not published yet)` | Entri terbarunya baru berupa tag; Release-nya belum dipublikasikan. Diperbarui sendiri pada pengecekan berikutnya. |
+| "Network error: cannot verify the server's security certificate" (juga muncul untuk masalah sertifikat di pengecekan mana pun) | Windows tidak memercayai sertifikat yang ditunjukkan GitHub. Penyebab umum: "HTTPS scanning" antivirus atau VPN / proxy yang menandatangani ulang lalu lintas, tanggal atau jam PC salah, atau Windows belum punya sertifikat root yang biasanya diunduh otomatis. Coba: atur tanggal dan jam yang benar, jalankan Windows Update, buka https://github.com sekali di Microsoft Edge, lalu cek lagi. Aplikasi tidak pernah mematikan pemeriksaan sertifikat, jadi tidak ada opsi "abaikan". |
 
 ## Lisensi
 

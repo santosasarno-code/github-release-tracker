@@ -1,4 +1,4 @@
-# Your personal data: NEVER commit these (projects.json can contain your GitHub token in plain text)
+# Your personal data: NEVER commit these (older versions kept your GitHub token in projects.json in plain text)
 projects.json
 projects.json.bak
 projects.json.tmp
@@ -14,3 +14,9 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Secrets and local state next to projects.json
+github-token.dat
+google-oauth.json
+google-drive.dat
+google-drive-info.json

@@ -22,6 +22,9 @@ A small, portable Windows app that tracks the latest release of the projects you
 - **Filter** the list: type in the search box (Ctrl+F jumps there, Esc clears it) to show only projects whose name or repository contains every word you typed, and/or pick *Show:* All projects / ★ Favorites / Updates available / Errors / Up to date / No releases. It only changes what is listed; nothing is removed or saved differently. The box shows "n of m".
 - **Favorites**: right-click > *Add to favorites* (works on several selected rows; *Remove from favorites* when all selected already are). Favorites show a ★ before the name; the star is only drawn, so renaming, sorting and searching use the plain name. Show only them with *Show:* ★ Favorites.
 - **Check selected** (right-click): re-check only the selected projects. *Check for updates* still checks all.
+- **Copy version** (right-click, or **Ctrl+C**): copies the *Current release* text of the selected projects, one line each (for example `v1.2.3`, `v1.2.3 (pre-release)` or `v1.2.3 (tag)`). Projects without a release are skipped.
+- A project that pushed a **tag before publishing its Release** shows `(tag)` and `(release not published yet)` until the Release exists, then updates by itself.
+- **Google Drive backup** (Settings > Drive backup...): dated copies of your project list in your own Drive, same format as the Rust edition.
 - A project whose repository was **deleted or made private** shows a red *Not found (deleted or private)* error, keeps its last known release, and recovers by itself when the repository is back. A server that is down shows *Server down (HTTP 5xx). Try later.*
 - When the **GitHub rate limit** is reached the run stops, no single project is marked as an error, and the status bar says how many projects were not checked and when the limit resets. Add a token in Settings for a higher limit.
 - The window **remembers its size, position (also which monitor) and maximized state**. If that monitor is gone it opens on the main one. To reset it, close the app and delete the `"window"` entry under `"settings"` in `projects.json`.
@@ -64,7 +67,8 @@ Only the rows you can see are selected, so with a filter on, *Remove* and *Mark 
 | Save / cancel a rename | **Enter** / **Esc** |
 | Open the release page | Double-click any column except **Project**, or *Open release page* |
 | Remove the selected projects | **Delete**, or *Remove* (always asks first) |
-| Row menu | **Right-click** a row: Open release page, Open repository, Check selected, Mark as seen, Add to favorites, Rename, Reset name, Include pre-releases, Remove. Right-clicking a row that is not selected selects it first |
+| Copy the current release text | **Ctrl+C**, or right-click > *Copy version* |
+| Row menu | **Right-click** a row: Open release page, Open repository, Check selected, Copy version, Mark as seen, Add to favorites, Rename, Reset name, Include pre-releases, Remove. Right-clicking a row that is not selected selects it first |
 
 ### The list and window
 | Action | How |
@@ -157,7 +161,13 @@ pyinstaller --onefile --windowed --icon icon.ico --name GitHubReleaseTracker git
 - Your list is saved in `projects.json` **next to the `.exe`**. If that folder is read-only (for example `Program Files`), it uses `%APPDATA%\GitHubReleaseTracker` instead.
 - **Export** writes a separate `.json` file for backup or moving to another PC. **Import** reads it back (and also reads the `projects.json` of older builds).
 - **Custom names travel with the file.** If you rename a project and share your Export, the other person's **Import** shows your names for projects they do not have yet. For a project they already have, **Merge** keeps their entry and name unchanged (your name is not applied); **Replace** swaps their whole list for the file, names included. Files exported by v1.1.0 still import in older versions, but the custom names are dropped.
-- Settings has an optional GitHub token. It is **not needed** for normal use. If you add one, it is stored **in plain text** in `projects.json`, so do not share or upload that file. Exported files never contain the token.
+- Settings has an optional GitHub token. It is **not needed** for normal use. If you add one, it is stored in `github-token.dat` next to `projects.json` (not inside it): encrypted for your Windows user with DPAPI, or, on Linux / macOS where there is no system encryption, as a plain file only you can read. It is never exported or backed up. A token from an older `projects.json` is moved there automatically. The file is useless on another PC or Windows user (enter the token again). The Rust edition (2.5.0 and later) uses the same file.
+
+## Google Drive backup
+
+Settings > **Drive backup...** keeps dated copies of your project list in your own Google Drive (folder `GitHub Release Tracker`, the last 10 are kept), so a lost PC does not lose the list. It is manual: **Back up now**, **Restore...** (pick one, then Merge or Replace like Import) and **Open Drive folder**. It works exactly like in the [Rust edition](https://github.com/santosasarno-code/github-release-tracker-rs#google-drive-backup) and the backup files are the same format, so either edition can restore the other's backups. The app only sees files it created itself (`drive.file` scope), and your GitHub token is never in a backup.
+
+You need a free Google Cloud "OAuth client" of your own once (type **Desktop app**, Google Drive API enabled, yourself added as a test user). The step-by-step guide, the notes on keeping the file safe and the problem table are in the [Rust edition's README](https://github.com/santosasarno-code/github-release-tracker-rs#one-time-setup). Save the downloaded JSON as `google-oauth.json` next to `projects.json`. The sign-in is stored in `google-drive.dat` (encrypted for your Windows user; useless on another PC: click Connect again). **Disconnect** tells Google to revoke the access, then deletes the local sign-in. The app starts a temporary local port (`127.0.0.1`) only to receive Google's answer during Connect.
 
 ## Known limitations
 
@@ -192,6 +202,8 @@ pyinstaller --onefile --windowed --icon icon.ico --name GitHubReleaseTracker git
 | "Not found" when adding a project | Check the spelling. Private repositories are not supported without a token. |
 | Windows SmartScreen / antivirus warning | See the note under *Use the `.exe`*. |
 | A project shows "No releases published" | The repository has no GitHub Releases and no tags yet. |
+| A project shows `(release not published yet)` | Its newest entry is only a tag; the Release has not been published yet. It updates by itself on a later check. |
+| "Network error: cannot verify the server's security certificate" (also shown for a certificate problem on any check) | Windows does not trust the certificate GitHub presented. Usual causes: antivirus "HTTPS scanning" or a VPN / proxy that re-signs traffic, a wrong date or time on the PC, or Windows missing a root certificate it normally downloads on demand. Try: set the correct date and time, run Windows Update, open https://github.com once in Microsoft Edge, then check again. The app never turns certificate checks off, so there is no "ignore" option. |
 
 ## License
 
